@@ -350,7 +350,7 @@ class RiskFlowBaseHandler:
         )
         if self._timing_node:
             record_result(self._timing_node, "direct", changed_at)
-        elif isinstance(self, ForApprove):
+        elif isinstance(self, (ForApprove, AutoProcess)):
             node = getattr(self, "_reused_task_node", None) or self.risk.last_history
             if node and node.action == self.__class__.__name__:
                 record_result(node, "poll", changed_at)
@@ -1361,6 +1361,7 @@ class AutoProcess(RiskFlowBaseHandler):
             node.duration = process_result["duration"]
             update_fields.append("duration")
         node.save(update_fields=update_fields)
+        record_result(node, "poll", node.last_synced_at)
 
     def record_history(self, process_result: dict, **kwargs) -> None:
         # 首次执行记录完整信息

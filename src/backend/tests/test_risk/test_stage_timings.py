@@ -7,10 +7,20 @@ from django.test import override_settings
 from django.utils import timezone
 
 from services.web.risk.constants import RiskStatus
-from services.web.risk.handlers.ticket import CloseRisk, ForApprove, NewRisk, ReOpen
+from services.web.risk.handlers.ticket import (
+    AutoProcess,
+    CloseRisk,
+    ForApprove,
+    NewRisk,
+    ReOpen,
+)
 from services.web.risk.models import Risk
 from services.web.risk.stage_monitor import report_stage_day
 from services.web.risk.stage_results import fetch_approval_times
+from services.web.risk.tasks import (
+    apply_sops_task_callback,
+    refresh_auto_process_detail,
+)
 from tests.test_risk.test_tickets.base import RiskContext, RuleContext, TicketTest
 
 
@@ -62,6 +72,45 @@ class StageTimingTest(TicketTest):
             self.assertEqual(by_stage["approval_external"]["duration_seconds"], 1440)
             self.assertEqual(by_stage["approval_sync"]["duration_seconds"], 300)
             self.assertEqual(by_stage["manual"]["state"], "running")
+
+    def test_callback_and_late_detail(self):
+        with RuleContext(pa_info={"need_approve": False}) as (_, rule), RiskContext() as risk:
+            risk.rule_id = rule.rule_id
+            risk.rule_version = rule.version
+            risk.status = RiskStatus.AUTO_PROCESS
+            risk.save()
+            with patch(
+                "services.web.risk.handlers.ticket.api.bk_sops.get_template_info",
+                return_value={"pipeline_tree": {"constants": {}}},
+            ), patch(
+                "services.web.risk.handlers.ticket.api.bk_sops.create_task", return_value={"task_id": "123"}
+            ), patch(
+                "services.web.risk.handlers.ticket.api.bk_sops.start_task"
+            ), patch(
+                "services.web.risk.handlers.ticket.api.bk_sops.get_task_status", return_value={"state": "RUNNING"}
+            ):
+                AutoProcess(risk_id=risk.risk_id, operator="admin").run()
+            node = risk.last_history
+            now = timezone.now() + timedelta(seconds=100)
+            status = {
+                "state": "FINISHED",
+                "start_time": (now - timedelta(seconds=65)).isoformat(),
+                "finish_time": (now - timedelta(seconds=5)).isoformat(),
+            }
+            with patch("services.web.risk.tasks.process_one_risk.delay"), patch(
+                "services.web.risk.tasks._schedule_callback_detail_refresh"
+            ), patch("services.web.risk.tasks.timezone.now", return_value=now) as clock, patch(
+                "services.web.risk.tasks.api.bk_sops.get_task_status", return_value=status
+            ):
+                apply_sops_task_callback(str(node.id), True, 1)
+                clock.return_value = now + timedelta(minutes=10)
+                refresh_auto_process_detail(str(node.id))
+            with patch.object(Risk, "iam_risk_filter", return_value=Q(pk__isnull=False)):
+                rows = resource.risk.retrieve_stage_timings.request({"risk_id": risk.risk_id})["rounds"][0]["stages"]
+            by_stage = {s["stage"]: s for s in rows}
+            self.assertEqual(by_stage["sync"]["duration_seconds"], 5)
+            self.assertEqual(by_stage["sync"]["sync_method"], "callback")
+            self.assertEqual(by_stage["execution"]["duration_seconds"], 60)
 
     def test_manual_and_reopen(self):
         with RiskContext({"status": RiskStatus.NEW}) as risk, patch.object(

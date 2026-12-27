@@ -1544,6 +1544,7 @@ def _apply_callback_terminal(node: TicketNode, callback_success: bool) -> None:
     node.status = TicketNodeStatus.FINISHED
     node.last_synced_at = timezone.now()
     node.save(update_fields=["process_result", "status", "last_synced_at"])
+    record_result(node, "callback", node.last_synced_at, confirmed_only=True)
 
 
 def _schedule_callback_detail_refresh(node_id: str, retry: int) -> None:
@@ -1673,6 +1674,8 @@ def apply_sops_task_callback(node_id: str, callback_success: bool, execution_rou
                 finalized = True
                 is_test = node.is_test
                 risk_id = node.risk_id
+            if finalized:
+                record_result(node, "callback", node.last_synced_at)
     except Exception as err:  # NOCC:broad-except(回源结果落库失败不写失败终态)
         logger_celery.exception("[SopsTaskCallback] Apply source result error %s %s", node_id, err)
         return
@@ -1708,6 +1711,7 @@ def refresh_auto_process_detail(node_id: str, retry: int = 0):
                 _apply_auto_process_status(node, status, task_id=task_id)
                 node.last_synced_at = timezone.now()
                 node.save(update_fields=["process_result", "duration", "sops_start_time", "last_synced_at"])
+                record_result(node, "callback", node.last_synced_at)
             else:
                 if decision == SOP_STATUS_WRITE_CONFLICT:
                     logger_celery.warning(
