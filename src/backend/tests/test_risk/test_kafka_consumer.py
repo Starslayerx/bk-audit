@@ -21,6 +21,8 @@ from collections import namedtuple
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
+from bk_resource import resource
+from django.db.models import Q
 from django.test import TestCase, override_settings
 
 from services.web.risk.constants import RiskEventProcessResult
@@ -239,7 +241,12 @@ class TestAuditEventKafkaRecordConsumer(TestCase):
         records_batch = [
             make_record("queue_test", 0, 1, value=event_ok),
             make_record("queue_test", 0, 2, value=event_skip),
+            make_record("queue_test", 0, 3, value={**event_ok, "raw_event_id": "k-003"}),
         ]
+        records_batch[0].timestamp_type = 1
+        records_batch[0].timestamp = now_ms
+        records_batch[2].timestamp_type = 0
+        records_batch[2].timestamp = now_ms
         mock_consumer = MagicMock()
         mock_consumer.poll.side_effect = [{MockTopicPartition("queue_test", 0): records_batch}, {}]
 
@@ -253,3 +260,12 @@ class TestAuditEventKafkaRecordConsumer(TestCase):
         # Only the running strategy event should create a risk
         self.assertEqual(Risk.objects.filter(strategy_id=201, raw_event_id="k-001").count(), 1)
         self.assertEqual(Risk.objects.filter(strategy_id=202, raw_event_id="k-002").count(), 0)
+        with patch.object(Risk, "iam_risk_filter", return_value=Q(pk__isnull=False)):
+            rows = []
+            for raw_id in ("k-001", "k-003"):
+                risk = Risk.objects.get(raw_event_id=raw_id)
+                detail = resource.risk.retrieve_stage_timings.request({"risk_id": risk.risk_id})
+                rows.append({s["stage"]: s for s in detail["rounds"][0]["stages"]})
+        self.assertEqual(rows[0]["queue"]["ended_at"], rows[1]["queue"]["ended_at"])
+        self.assertIsNotNone(rows[0]["queue"]["duration_seconds"])
+        self.assertIsNone(rows[1]["queue"]["duration_seconds"])

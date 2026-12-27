@@ -20,6 +20,7 @@ import abc
 import time
 
 from blueapps.utils.logger import logger
+from django.utils import timezone
 from kafka import KafkaConsumer
 
 from core.connection import ping_db
@@ -38,6 +39,7 @@ class KafkaRecordConsumer:
     def process(self):
         while True:
             data = self.consumer.poll(timeout_ms=self.timeout_ms, max_records=self.max_records)
+            self.polled_at = timezone.now()
             if not data:
                 logger.info(f"[{self.__class__.__name__}] no message received, wait {self.sleep_time}s ...")
                 if not self.sleep_wait:
@@ -52,7 +54,10 @@ class KafkaRecordConsumer:
             )
             # 重连 db，防止消费者长时间没有消费数据的情况下， db 连接因为空闲被释放
             ping_db()
-            self.process_poll_data(data)
+            try:
+                self.process_poll_data(data)
+            finally:
+                self.polled_at = None
             self.consumer.commit()
 
     def process_poll_data(self, data: dict):

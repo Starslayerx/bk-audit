@@ -124,6 +124,26 @@ class RiskEventProcessMetricTests(TestCase):
         self.assertEqual(Risk.objects.count(), 1)
 
     @mock.patch("core.monitor.report_metric_to_bk_monitor.delay")
+    def test_queue_timing_and_merged_event(self, _delay_mock):
+        from bk_resource import resource
+        from django.db.models import Q
+        from django.utils import timezone
+
+        self._create_running_strategy(193)
+        eligible = RiskHandler.fetch_eligible_strategy_ids()
+        polled = timezone.now()
+        queued = polled - datetime.timedelta(seconds=3)
+        event = self._event(event_time=int((queued - datetime.timedelta(seconds=1)).timestamp() * 1000))
+        handler = RiskHandler()
+        handler.generate_risk(event, eligible, queued_at=queued, polled_at=polled)
+        handler.generate_risk(event, eligible, queued_at=queued, polled_at=polled)
+        with mock.patch.object(Risk, "iam_risk_filter", return_value=Q(pk__isnull=False)):
+            data = resource.risk.retrieve_stage_timings.request({"risk_id": Risk.objects.get().risk_id})
+        rows = data["rounds"][0]["stages"]
+        self.assertEqual(sum(row["stage"] == "creation" for row in rows), 1)
+        self.assertEqual([row["duration_seconds"] for row in rows if row["stage"] == "queue"], [3])
+
+    @mock.patch("core.monitor.report_metric_to_bk_monitor.delay")
     def test_existing_risk_records_updated(self, _delay_mock):
         self._create_running_strategy(193)
         eligible = RiskHandler.fetch_eligible_strategy_ids()

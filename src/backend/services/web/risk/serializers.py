@@ -101,7 +101,12 @@ class StageTimingSummarySerializer(serializers.Serializer):
     end_date = serializers.DateField()
     stage = serializers.ChoiceField(
         required=False,
-        choices=("creation",),
+        choices=(
+            "creation",
+            "before_queue",
+            "queue",
+            "after_poll",
+        ),
     )
     result = serializers.CharField(required=False, max_length=24)
     sync_method = serializers.CharField(required=False, max_length=16)

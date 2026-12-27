@@ -17,6 +17,7 @@ to the current version of the project delivered to anyone in the future.
 """
 
 import json
+from datetime import datetime, timezone
 from time import sleep
 
 from blueapps.utils.logger import logger
@@ -95,7 +96,21 @@ class AuditEventKafkaRecordConsumer(KafkaRecordConsumer):
         )
         if isinstance(value, dict) and value.get('manual_event_id'):
             return
-        RiskHandler().generate_risk(value, self.eligible_strategy_ids, counter=self._process_counter)
+        # Kafka 的 CreateTime 是生产方时间，只有 LogAppendTime 表示实际入队。
+        queued_at = None
+        if getattr(record, "timestamp_type", None) == 1 and record.timestamp is not None and record.timestamp >= 0:
+            try:
+                queued_at = datetime.fromtimestamp(record.timestamp / 1000, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                logger.warning(
+                    "Invalid Kafka append timestamp for topic=%s partition=%s", record.topic, record.partition
+                )
+        timing = {}
+        if queued_at:
+            timing["queued_at"] = queued_at
+        if getattr(self, "polled_at", None):
+            timing["polled_at"] = self.polled_at
+        RiskHandler().generate_risk(value, self.eligible_strategy_ids, counter=self._process_counter, **timing)
 
 
 class Command(BaseCommand):

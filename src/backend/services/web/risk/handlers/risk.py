@@ -90,6 +90,9 @@ class RiskHandler:
         eligible_strategy_ids: Set[str],
         manual: bool = False,
         counter: Optional[RiskEventProcessCounter] = None,
+        *,
+        queued_at=None,
+        polled_at=None,
     ):
         """
         生成风险
@@ -103,7 +106,14 @@ class RiskHandler:
         # create_risk 正常返回时各出口已记过结果；之后的渲染、通知失败不重复记异常
         create_finished = False
         try:
-            is_create, risk = self.create_risk(event, eligible_strategy_ids, manual=manual, counter=counter)
+            is_create, risk = self.create_risk(
+                event,
+                eligible_strategy_ids,
+                manual=manual,
+                counter=counter,
+                queued_at=queued_at,
+                polled_at=polled_at,
+            )
             create_finished = True
             if risk:
                 # 触发渲染任务
@@ -289,6 +299,9 @@ class RiskHandler:
         eligible_strategy_ids: Set[str],
         manual: bool = False,
         counter: Optional[RiskEventProcessCounter] = None,
+        *,
+        queued_at=None,
+        polled_at=None,
     ) -> Tuple[bool, Optional[Risk]]:
         """
         创建或更新风险
@@ -413,7 +426,7 @@ class RiskHandler:
             else:
                 # 场景策略：生成时固化关注人名单与通知组快照（含通知方式，供后续通知与追溯）
                 self._snapshot_scene_followers(risk)
-            record_creation(risk)
+            record_creation(risk, queued_at, polled_at)
         logger.info("[CreateRisk] Risk created. risk_id=%s", risk.risk_id)
         self._record(counter, event, RiskEventProcessResult.CREATED.value)
 

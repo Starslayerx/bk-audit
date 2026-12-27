@@ -37,8 +37,25 @@ def duration(start, end):
     return None
 
 
-def record_creation(risk):
+def record_creation(risk, queued_at, polled_at):
     rows = [creation(risk)]
+    if queued_at or polled_at:
+        for stage, start, end in (
+            ("before_queue", risk.event_time, queued_at),
+            ("queue", queued_at, polled_at),
+            ("after_poll", polled_at, risk.created_at),
+        ):
+            rows.append(
+                RiskStageTiming(
+                    risk_id=risk.risk_id,
+                    strategy_id=risk.strategy_id,
+                    stage=stage,
+                    started_at=start,
+                    ended_at=end,
+                    state="finished",
+                    time_source="kafka",
+                )
+            )
     RiskStageTiming.objects.bulk_create(rows)
     for ended_at in {row.ended_at for row in rows if row.ended_at}:
         mark_for_review(risk.strategy_id, ended_at)
