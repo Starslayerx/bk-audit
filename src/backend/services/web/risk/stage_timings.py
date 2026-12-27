@@ -72,11 +72,13 @@ def record_creation(risk, queued_at, polled_at):
         mark_for_review(risk.strategy_id, ended_at)
 
 
-def begin(risk, stage, at):
+def begin(risk, stage, at, *, reopen=False):
     rows = RiskStageTiming.objects.filter(risk_id=risk.risk_id)
     round_no = rows.aggregate(last=Max("round_no"))["last"]
     if round_no is None:
-        round_no = 1
+        round_no = 1 + TicketNode.objects.filter(risk_id=risk.risk_id, action="ReOpen", is_test=False).count()
+    elif reopen:
+        round_no += 1
     occurrence = rows.filter(round_no=round_no, stage=stage).aggregate(last=Max("occurrence_no"))["last"] or 0
     return RiskStageTiming.objects.create(
         risk_id=risk.risk_id,
@@ -104,6 +106,9 @@ def transition(risk, action, previous, at, requested_at, node=None):
         confirmation = active.filter(stage="confirmation").first() or begin(risk, "confirmation", risk.created_at)
         finish(confirmation, at, "confirmed" if action == "ConfirmRisk" else "misreport")
         return
+    if action == "ReOpen":
+        begin(risk, "manual", at, reopen=True)
+        return
     if action == "CloseRisk":
         if previous != RiskStatus.CLOSED:
             for row in active:
@@ -123,16 +128,24 @@ def transition(risk, action, previous, at, requested_at, node=None):
 def historical_stages(risk, nodes=None):
     """仅使用有明确动作边界的历史。未知的首次确认时间和同步方式保持为空。"""
     number = 1
+    manual_start = None
     occurrences = defaultdict(int)
     if nodes is None:
         nodes = TicketNode.objects.filter(risk_id=risk.risk_id, is_test=False).order_by("timestamp", "id")
     for node in nodes:
         at = datetime.fromtimestamp(node.timestamp, tz=dt_timezone.utc)
+        if node.action == "ReOpen":
+            number += 1
+            manual_start = at
         stage = None
         start = None
         if node.action in ("ConfirmRisk", "ConfirmAsMisReport"):
             stage = "confirmation"
             start = risk.created_at
+        elif node.action in ("CloseRisk", "ForApprove", "AutoProcess") and manual_start:
+            stage = "manual"
+            start = manual_start
+            manual_start = None
         if stage:
             occurrences[number, stage] += 1
             yield RiskStageTiming(

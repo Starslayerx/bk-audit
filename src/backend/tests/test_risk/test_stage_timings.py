@@ -6,6 +6,8 @@ from django.db.models import Q
 from django.test import override_settings
 from django.utils import timezone
 
+from services.web.risk.constants import RiskStatus
+from services.web.risk.handlers.ticket import CloseRisk, NewRisk, ReOpen
 from services.web.risk.models import Risk
 from services.web.risk.stage_monitor import report_stage_day
 from tests.test_risk.test_tickets.base import RiskContext, TicketTest
@@ -17,6 +19,21 @@ class StageTimingTest(TicketTest):
         permissions = patch.object(Risk, "iam_risk_filter", return_value=Q(pk__isnull=False))
         permissions.start()
         self.addCleanup(permissions.stop)
+
+    def test_manual_and_reopen(self):
+        with RiskContext({"status": RiskStatus.NEW}) as risk, patch.object(
+            Risk, "iam_risk_filter", return_value=Q(pk__isnull=False)
+        ):
+            args = {"risk_id": risk.risk_id, "operator": "admin"}
+            NewRisk(**args).run()
+            CloseRisk(**args).run(description="first close")
+            ReOpen(**args).run(new_operators=["admin"])
+            CloseRisk(**args).run(description="second close")
+            rounds = resource.risk.retrieve_stage_timings.request({"risk_id": risk.risk_id})["rounds"]
+            self.assertEqual(
+                [[s["stage"] for s in r["stages"]] for r in rounds], [["creation", "dispatch", "manual"], ["manual"]]
+            )
+            self.assertTrue(all(r["stages"][-1]["state"] == "finished" for r in rounds))
 
     @override_settings(LOG_EXPORT_STATUS_DATA_ID=1, LOG_EXPORT_STATUS_ACCESS_TOKEN="test")
     def test_daily_report_retries_and_deduplicates(self):
