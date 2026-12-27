@@ -117,6 +117,9 @@ class StageTimingSummarySerializer(serializers.Serializer):
             "sync",
             "wait_close",
             "wait_failure",
+            "wait_retry",
+            "redispatch",
+            "retry",
         ),
     )
     result = serializers.CharField(required=False, max_length=24)

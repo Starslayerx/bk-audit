@@ -207,6 +207,7 @@ from services.web.risk.serializers import (
     UpdateRiskLabelReqSerializer,
     UpdateRiskRequestSerializer,
 )
+from services.web.risk.stage_results import record_result, record_retry
 from services.web.risk.tasks import (
     _build_manual_event_time_range,
     export_risks_to_mail,
@@ -1473,6 +1474,7 @@ class RetryAutoProcess(RiskMeta):
                     locked_node.process_result = locked_result
                     locked_node.last_synced_at = timezone.now()
                     locked_node.save(update_fields=["process_result", "last_synced_at"])
+                    record_result(locked_node, "poll", locked_node.last_synced_at)
             raise RiskStatusInvalid(
                 message=gettext("当前任务没有可重试的失败节点（SOPS状态：%s），请重新发起处理") % (status.get("state") or gettext("未知"))
             )
@@ -1497,6 +1499,17 @@ class RetryAutoProcess(RiskMeta):
             # 行锁重取，避免并发点击重试互相覆盖
             node = TicketNode.objects.select_for_update().get(id=node.id)
             # 回源补齐各失败节点的 error_message，保证重试快照固化到真实的失败现场（锁内、复检之后）
+            if get_execution_round(node.process_result) != expected_execution_round:
+                raise RiskStatusInvalid(message=gettext("任务已重试，请刷新后查看"))
+            if (
+                not node.is_test
+                and TicketNode.objects.filter(
+                    risk_id=risk.risk_id, action="ReOpen", timestamp__gt=node.timestamp, is_test=False
+                ).exists()
+            ):
+                raise RiskStatusInvalid(message=gettext("风险单已重新打开，不能重试上一轮任务"))
+            if (node.process_result.get("status") or {}).get("state") in SOPSTaskStatus.get_success_status():
+                raise RiskStatusInvalid(message=gettext("任务已成功，无法重试"))
             fill_failure_info(status, task_id=task_id)
             process_result = node.process_result or {}
             # 手动重试进入新一轮执行：回调消费据此校验轮次，避免上一轮迟到失败回调污染本轮。
@@ -1524,6 +1537,7 @@ class RetryAutoProcess(RiskMeta):
             process_result["retried_node_ids"] = sorted(retried_before | retried_node_ids)
             # 对每个失败的节点（含子流程内嵌套的失败节点），获取节点输入并重试：
             # 外部重试动作在风险单锁内发起，随后立即本地登记为运行中（复审 P1 并发约束）
+            requested_at = timezone.now()
             for item in iter_status_nodes(status):
                 if item["state"] != SOPSTaskStatus.FAILED:
                     continue
@@ -1548,6 +1562,7 @@ class RetryAutoProcess(RiskMeta):
             process_result["status"]["state"] = SOPSTaskStatus.RUNNING
             node.process_result = process_result
             node.save(update_fields=["status", "process_result", "operator", "last_synced_at"])
+            record_retry(node, requested_at, new_execution_round)
             # 若最后一个节点为处理套餐节点，则更新状态为自动处理中，并清理处理人
             if risk.last_history.id == node.id:
                 risk.status = RiskStatus.AUTO_PROCESS
@@ -1584,6 +1599,7 @@ class RetryAutoProcess(RiskMeta):
                                 "last_synced_at",
                             ]
                         )
+                        record_result(locked_node, "poll", locked_node.last_synced_at)
                         if not locked_node.is_test and locked_node.status == TicketNodeStatus.FINISHED:
                             trigger_flow_node_id = str(locked_node.id)
                     else:

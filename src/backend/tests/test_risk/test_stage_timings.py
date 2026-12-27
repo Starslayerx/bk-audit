@@ -20,6 +20,7 @@ from services.web.risk.stage_results import fetch_approval_times
 from services.web.risk.tasks import (
     apply_sops_task_callback,
     refresh_auto_process_detail,
+    sync_one_auto_result,
 )
 from tests.test_risk.test_tickets.base import RiskContext, RuleContext, TicketTest
 
@@ -117,6 +118,112 @@ class StageTimingTest(TicketTest):
             self.assertEqual(by_stage["approval_external"]["duration_seconds"], 1440)
             self.assertEqual(by_stage["approval_sync"]["duration_seconds"], 300)
             self.assertEqual(by_stage["manual"]["state"], "running")
+
+    @override_settings(LOG_EXPORT_STATUS_DATA_ID=1, LOG_EXPORT_STATUS_ACCESS_TOKEN="test")
+    def test_retry_across_midnight(self):
+        with RuleContext(pa_info={"need_approve": False}) as (_, rule), RiskContext() as risk:
+            risk.rule_id = rule.rule_id
+            risk.rule_version = rule.version
+            risk.status = RiskStatus.AUTO_PROCESS
+            risk.save()
+            start = timezone.localtime().replace(hour=23, minute=40, second=0, microsecond=0)
+
+            def stamp(minutes):
+                return start + timedelta(minutes=minutes)
+
+            failed = {
+                "state": "FAILED",
+                "start_time": start.isoformat(),
+                "finish_time": stamp(5).isoformat(),
+                "children": {
+                    "a": {
+                        "id": "a",
+                        "state": "FAILED",
+                        "start_time": start.isoformat(),
+                        "finish_time": stamp(5).isoformat(),
+                    }
+                },
+            }
+            success = {
+                "state": "FINISHED",
+                "start_time": start.isoformat(),
+                "finish_time": stamp(137).isoformat(),
+                "children": {
+                    "a": {
+                        "id": "a",
+                        "state": "FINISHED",
+                        "start_time": stamp(127).isoformat(),
+                        "finish_time": stamp(137).isoformat(),
+                    }
+                },
+            }
+            with patch("services.web.risk.tasks.timezone.now", return_value=start) as clock, patch(
+                "services.web.risk.handlers.ticket.api.bk_sops.get_template_info",
+                return_value={"pipeline_tree": {"constants": {}}},
+            ), patch(
+                "services.web.risk.handlers.ticket.api.bk_sops.create_task", return_value={"task_id": "123"}
+            ), patch(
+                "services.web.risk.handlers.ticket.api.bk_sops.start_task"
+            ), patch(
+                "services.web.risk.tasks.api.bk_sops.get_task_status",
+                side_effect=[{"state": "RUNNING"}, failed, {"state": "RUNNING"}, success],
+            ), patch(
+                "services.web.risk.resources.risk.api.bk_sops.get_node_data", return_value={"inputs": {}}
+            ), patch(
+                "services.web.risk.resources.risk.api.bk_sops.operate_node"
+            ), patch(
+                "services.web.risk.resources.risk.get_request_username", return_value="admin"
+            ), patch(
+                "services.web.risk.tasks.process_one_risk.delay"
+            ), patch(
+                "services.web.risk.tasks._schedule_callback_detail_refresh"
+            ), patch(
+                "services.web.risk.resources.risk.sync_auto_result.apply_async"
+            ):
+                AutoProcess(risk_id=risk.risk_id, operator="admin").run()
+                node = risk.last_history
+                clock.return_value = stamp(6)
+                apply_sops_task_callback(str(node.id), False, 1)
+                with patch(
+                    "services.web.risk.stage_monitor.api.bk_monitor.report_metric", return_value={"results": [True]}
+                ) as send:
+                    report_stage_day(start.date())
+                    self.assertEqual(send.call_count, 1)
+                clock.return_value = stamp(126)
+                resource.risk.retry_auto_process.request({"risk_id": risk.risk_id, "node_id": str(node.id)})
+                clock.return_value = stamp(138)
+                sync_one_auto_result(str(node.id))
+                apply_sops_task_callback(str(node.id), True, 2)
+                clock.return_value = stamp(150)
+                CloseRisk(risk_id=risk.risk_id, operator="admin").run(description="close")
+            with patch.object(Risk, "iam_risk_filter", return_value=Q(pk__isnull=False)):
+                rows = resource.risk.retrieve_stage_timings.request({"risk_id": risk.risk_id})["rounds"][0]["stages"]
+                summary = resource.risk.stage_timing_summary.request(
+                    {
+                        "strategy_id": risk.strategy_id,
+                        "start_date": start.date().isoformat(),
+                        "end_date": stamp(138).date().isoformat(),
+                        "stage": "auto",
+                    }
+                )
+            self.assertEqual([s["count"] for day in summary["daily"] for s in day["stages"]], [0, 1])
+            durations = {s["stage"]: s["duration_seconds"] for s in rows}
+            self.assertEqual(
+                [durations[k] for k in ("auto", "wait_retry", "redispatch", "retry", "wait_close")],
+                [8280, 7200, 60, 600, 720],
+            )
+            self.assertEqual([s["sync_method"] for s in rows if s["stage"] == "sync"], ["callback", "poll"])
+            with patch(
+                "services.web.risk.stage_monitor.api.bk_monitor.report_metric", return_value={"results": [True]}
+            ) as send:
+                report_stage_day(start.date())
+                send.assert_not_called()
+                with override_settings(RISK_STAGE_MONITOR_SUPPORTS_CORRECTION=True):
+                    report_stage_day(start.date())
+                    report_stage_day(start.date())
+                send.assert_called_once()
+                corrected = [row for row in send.call_args.args[0]["data"] if row["dimension"]["stage"] == "auto"]
+                self.assertEqual(corrected[0]["metrics"], {"risk_stage_duration_count": 0})
 
     def test_callback_and_late_detail(self):
         with RuleContext(pa_info={"need_approve": False}) as (_, rule), RiskContext() as risk:

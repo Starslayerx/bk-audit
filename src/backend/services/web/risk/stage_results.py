@@ -16,6 +16,7 @@ from services.web.risk.utils.utils import (
     _resolve_task_finish_raw,
     _resolve_task_start_raw,
     get_execution_round,
+    iter_status_nodes,
     parse_sops_time,
 )
 
@@ -39,7 +40,22 @@ def segment(parent, stage, start, end, attempt, result, method="", source="recor
 
 
 def task_bounds(status, attempt, requested):
-    return parse_sops_time(_resolve_task_start_raw(status)), parse_sops_time(_resolve_task_finish_raw(status))
+    if attempt == 1:
+        return parse_sops_time(_resolve_task_start_raw(status)), parse_sops_time(_resolve_task_finish_raw(status))
+    # 任务级开始时间可能跨越多轮。只取本次重试后开始的步骤。
+    starts = []
+    ends = []
+    for item in iter_status_nodes(status):
+        start = parse_sops_time(item.get("start_time"))
+        if start and start >= requested:
+            starts.append(start)
+            end = parse_sops_time(item.get("finish_time"))
+            if end:
+                ends.append(end)
+    end = parse_sops_time(status.get("finish_time"))
+    if not end or end < requested:
+        end = max(ends, default=None)
+    return min(starts, default=None), end
 
 
 def fill_execution(node, attempt, *, terminal=True):
@@ -47,7 +63,7 @@ def fill_execution(node, attempt, *, terminal=True):
     execution = rows.filter(stage="execution" if attempt == 1 else "retry").first()
     if not execution:
         return
-    dispatch = None
+    dispatch = rows.filter(stage="redispatch").first()
     start, end = task_bounds(
         node.process_result.get("status") or {}, attempt, dispatch.started_at if dispatch else None
     )
@@ -68,6 +84,30 @@ def fill_execution(node, attempt, *, terminal=True):
         sync = rows.filter(stage="sync").first()
         if sync:
             mark_for_review(sync.strategy_id, sync.ended_at)
+
+
+def record_retry(node, requested_at, attempt):
+    if node.is_test:
+        return
+    parent = RiskStageTiming.objects.select_for_update().filter(node_id=str(node.id), stage="auto").first()
+    if parent is None:
+        return
+    mark_for_review(parent.strategy_id, parent.ended_at)
+    RiskStageTiming.objects.filter(
+        node_id=str(node.id), state="running", stage__in=("redispatch", "execution", "retry")
+    ).update(state="finished", result="superseded")
+    previous = RiskStageTiming.objects.filter(node_id=str(node.id), stage="wait_failure", state="running").first()
+    if previous:
+        previous.stage = "wait_retry"
+        previous.save(update_fields=["stage"])
+        finish(previous, requested_at, "retried")
+    parent.state = "running"
+    parent.result = ""
+    parent.ended_at = None
+    parent.sync_method = ""
+    parent.save(update_fields=["state", "result", "ended_at", "sync_method"])
+    segment(parent, "redispatch", requested_at, None, attempt, "")
+    segment(parent, "retry", None, None, attempt, "", source="sops")
 
 
 def record_result(node, method, at=None, *, confirmed_only=False):
@@ -116,6 +156,9 @@ def record_result(node, method, at=None, *, confirmed_only=False):
         segment(parent, "sync", None, at, attempt, result, method)
         if not confirmed_only:
             fill_execution(node, attempt)
+        RiskStageTiming.objects.filter(node_id=str(node.id), stage="redispatch", attempt_no=attempt).update(
+            state="finished"
+        )
         if result != "interrupted":
             segment(parent, "wait_close" if result == "success" else "wait_failure", at, None, attempt, result)
     else:
