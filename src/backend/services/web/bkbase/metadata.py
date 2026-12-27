@@ -151,7 +151,6 @@ def bounded_read_map(function, items, *, expand=None):
         workers = limit if expand is not None else min(limit, len(items))
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bkbase-list")
         pending, index = {}, 0
-        following = []
         try:
             while index < len(items) or pending:
                 _remaining_read_time()
@@ -165,11 +164,10 @@ def bounded_read_map(function, items, *, expand=None):
                 for future in done:
                     result = future.result()
                     results[pending[future]] = result
-                    if expand is not None:
-                        following.extend(expand(result))
                 for future in done:
                     del pending[future]
                 if not pending and index == len(items) and expand is not None:
+                    following = expand(results)
                     items.extend(following)
                     results.extend([None] * len(following))
                     expand = None
@@ -218,11 +216,16 @@ def list_raw_pages(read_page, namespaces):
             raise BKBaseResourceMappingError(message="Invalid raw Dataset pages_num")
         return namespace, page, response["pages_num"], response
 
-    def expand(result):
-        namespace, page, pages_num, _ = result
-        if page != 1:
-            return []
-        return [(namespace, next_page) for next_page in range(2, pages_num + 1)]
+    def expand(first_pages):
+        # 按页轮转项目，避免先完成首屏的大项目占满后续批次的并发槽位。
+        remaining = [(name, count) for name, _, count, _ in first_pages if count > 1]
+        tasks = []
+        page = 2
+        while remaining:
+            tasks.extend((name, page) for name, _ in remaining)
+            remaining = [(name, count) for name, count in remaining if count > page]
+            page += 1
+        return tasks
 
     results = bounded_read_map(read, [(name, 1) for name in namespaces], expand=expand)
     pages = {name: {} for name in namespaces}
