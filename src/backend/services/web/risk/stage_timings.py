@@ -120,9 +120,22 @@ def transition(risk, action, previous, at, requested_at, node=None):
         finish(dispatch, at)
         if risk.status == RiskStatus.AWAIT_PROCESS:
             begin(risk, "manual", at)
-        elif risk.status == RiskStatus.AUTO_PROCESS:
-            begin(risk, "auto", at)
         return
+    if action not in ("ForApprove",):
+        return
+    if node and not node.is_test:
+        for row in active.filter(stage__in=("manual", "wait_close", "wait_failure")):
+            finish(row, requested_at)
+        stage = "approval"
+        current = active.filter(stage=stage, node_id="").first() or begin(risk, stage, requested_at)
+        current.node_id = str(node.id)
+        current.save(update_fields=["node_id"])
+    if (
+        action == "ForApprove"
+        and risk.status == RiskStatus.AWAIT_PROCESS
+        and not active.filter(stage="manual").exists()
+    ):
+        begin(risk, "manual", at)
 
 
 def historical_stages(risk, nodes=None):

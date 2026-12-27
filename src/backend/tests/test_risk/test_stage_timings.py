@@ -7,10 +7,11 @@ from django.test import override_settings
 from django.utils import timezone
 
 from services.web.risk.constants import RiskStatus
-from services.web.risk.handlers.ticket import CloseRisk, NewRisk, ReOpen
+from services.web.risk.handlers.ticket import CloseRisk, ForApprove, NewRisk, ReOpen
 from services.web.risk.models import Risk
 from services.web.risk.stage_monitor import report_stage_day
-from tests.test_risk.test_tickets.base import RiskContext, TicketTest
+from services.web.risk.stage_results import fetch_approval_times
+from tests.test_risk.test_tickets.base import RiskContext, RuleContext, TicketTest
 
 
 class StageTimingTest(TicketTest):
@@ -19,6 +20,48 @@ class StageTimingTest(TicketTest):
         permissions = patch.object(Risk, "iam_risk_filter", return_value=Q(pk__isnull=False))
         permissions.start()
         self.addCleanup(permissions.stop)
+
+    @override_settings(BKAPP_ENABLE_ITSM_V4=False)
+    def test_approval_detail_and_rejection(self):
+        with RuleContext() as (_, rule), RiskContext() as risk:
+            risk.rule_id = rule.rule_id
+            risk.rule_version = rule.version
+            risk.status = RiskStatus.FOR_APPROVE
+            risk.save()
+            now = timezone.now()
+            with patch(
+                "services.web.risk.handlers.ticket.resource.itsm.get_service_detail", return_value={"fields": []}
+            ), patch("services.web.risk.handlers.ticket.api.bk_itsm.create_ticket", return_value={"sn": "test"}), patch(
+                "services.web.risk.handlers.ticket.api.bk_itsm.ticket_approve_result",
+                side_effect=[
+                    [{"current_status": "RUNNING"}],
+                    [{"current_status": "FINISHED", "approve_result": False}],
+                ],
+            ), patch(
+                "services.web.risk.tasks.timezone.now", return_value=now
+            ) as clock:
+                ForApprove(risk_id=risk.risk_id, operator="admin").run()
+                clock.return_value = now + timedelta(minutes=30)
+                with patch.object(fetch_approval_times, "delay") as delay, self.captureOnCommitCallbacks(
+                    execute=True
+                ), patch(
+                    "services.web.risk.stage_results.api.bk_itsm.get_ticket_info",
+                    return_value={
+                        "create_at": (now + timedelta(minutes=1)).isoformat(),
+                        "end_at": (now + timedelta(minutes=25)).isoformat(),
+                    },
+                ):
+                    ForApprove(risk_id=risk.risk_id, operator="admin").run()
+                    fetch_approval_times(str(risk.last_history.id), "test")
+                delay.assert_called_once()
+            with patch.object(Risk, "iam_risk_filter", return_value=Q(pk__isnull=False)):
+                rows = resource.risk.retrieve_stage_timings.request({"risk_id": risk.risk_id})["rounds"][0]["stages"]
+            by_stage = {s["stage"]: s for s in rows}
+            self.assertEqual(by_stage["approval"]["result"], "rejected")
+            self.assertEqual(by_stage["approval"]["duration_seconds"], 1800)
+            self.assertEqual(by_stage["approval_external"]["duration_seconds"], 1440)
+            self.assertEqual(by_stage["approval_sync"]["duration_seconds"], 300)
+            self.assertEqual(by_stage["manual"]["state"], "running")
 
     def test_manual_and_reopen(self):
         with RiskContext({"status": RiskStatus.NEW}) as risk, patch.object(

@@ -109,6 +109,9 @@ class StageTimingSummarySerializer(serializers.Serializer):
             "confirmation",
             "dispatch",
             "manual",
+            "approval",
+            "approval_external",
+            "approval_sync",
         ),
     )
     result = serializers.CharField(required=False, max_length=24)

@@ -114,6 +114,7 @@ from services.web.risk.report.markdown import render_ai_markdown
 from services.web.risk.report.markdown_extract import extract_markdown_report_body
 from services.web.risk.serializers import CreateEventSerializer
 from services.web.risk.stage_monitor import report_stage_day
+from services.web.risk.stage_results import record_result
 from services.web.risk.utils import (
     SOP_STATUS_WRITE_APPLY,
     SOP_STATUS_WRITE_CONFLICT,
@@ -1385,7 +1386,7 @@ def _handle_sync_one_failure(
 
 
 @celery_app.task(queue="risk", time_limit=settings.DEFAULT_CACHE_LOCK_TIMEOUT)
-def sync_one_auto_result(node_id: str):
+def sync_one_auto_result(node_id: str, sync_method: str = "poll"):
     """单节点状态同步：拉外部状态回写 TicketNode，节点已结束则推进风险流转。
 
     fan-out 补偿子任务与带 node_id 的直调路径（强制撤销等，task 直接调用即
@@ -1468,6 +1469,9 @@ def sync_one_auto_result(node_id: str):
                     node.status = TicketNodeStatus.FINISHED
             node.last_synced_at = timezone.now()
             node.save(update_fields=["process_result", "status", "duration", "sops_start_time", "last_synced_at"])
+            record_result(
+                node, sync_method if sync_method in ("callback", "poll", "direct") else "unknown", node.last_synced_at
+            )
             cache.delete(_sync_one_fail_key(node_id))
     except _SopsSyncQueryError as query_err:
         original_err = query_err.original
@@ -1764,7 +1768,7 @@ def sync_auto_result(node_id: str = None):
     """
 
     if node_id:
-        sync_one_auto_result(node_id=node_id)
+        sync_one_auto_result(node_id=node_id, sync_method="direct")
         return
 
     # 无 node_id 时收窄候选集：只有审批/套餐节点需要跟外部系统（ITSM/SOPS）同步状态，

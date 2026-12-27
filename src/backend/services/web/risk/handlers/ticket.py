@@ -63,6 +63,7 @@ from services.web.risk.models import (
     UserType,
 )
 from services.web.risk.parser import RiskNoticeParser
+from services.web.risk.stage_results import record_result
 from services.web.risk.stage_timings import transition
 from services.web.risk.utils import (
     SOP_STATUS_WRITE_CONFLICT,
@@ -347,6 +348,12 @@ class RiskFlowBaseHandler:
         transition(
             self.risk, self.__class__.__name__, previous, changed_at, self._approval_started_at, self._timing_node
         )
+        if self._timing_node:
+            record_result(self._timing_node, "direct", changed_at)
+        elif isinstance(self, ForApprove):
+            node = getattr(self, "_reused_task_node", None) or self.risk.last_history
+            if node and node.action == self.__class__.__name__:
+                record_result(node, "poll", changed_at)
         self.auth_current_operator()
         self.notice_current_operator()
         self.auth_notice_user()
@@ -823,6 +830,7 @@ class ForApprove(RiskFlowBaseHandler):
             create_kwargs["callback_url"] = build_itsm_approve_callback_url()
             create_kwargs["callback_token"] = callback_token
             self._callback_token = callback_token
+        self._approval_started_at = timezone.now()
         ticket = api.bk_itsm_v4.ticket_create(**create_kwargs)
         self._itsm_ticket_id = str(ticket.get("id") or "")
         status = get_itsm_ticket_status(ticket["id"])
@@ -841,6 +849,7 @@ class ForApprove(RiskFlowBaseHandler):
             field["value"] = form_data.get(field["key"], "")
             fields.append(field)
 
+        self._approval_started_at = timezone.now()
         ticket = api.bk_itsm.create_ticket(
             service_id=self.process_application.approve_service_id,
             creator=bk_resource_settings.PLATFORM_AUTH_ACCESS_USERNAME,
