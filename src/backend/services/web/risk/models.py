@@ -720,11 +720,58 @@ class RiskExperience(SoftDeleteModel):
         ordering = ["-id"]
 
 
+class RiskStageReport(models.Model):
+    """每日上报凭据。已上报的分组发生变化时保留原快照，等待核实监控更正能力。"""
+
+    objects = models.Manager()
+    day = models.DateField()
+    strategy_id = models.BigIntegerField()
+    groups = models.JSONField(default=list)
+    needs_review = models.BooleanField(default=False, db_index=True)
+    reported_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["day", "strategy_id"], name="risk_stage_report_day_uniq")]
+
+
+class RiskStageTiming(models.Model):
+    """一次阶段停留或一次执行的时间边界。独立保存首次确认，避免后续补查改写。"""
+
+    objects = models.Manager()
+    risk_id = models.CharField(max_length=255)
+    strategy_id = models.BigIntegerField()
+    round_no = models.PositiveIntegerField(default=1)
+    stage = models.CharField(max_length=32)
+    occurrence_no = models.PositiveIntegerField(default=1)
+    attempt_no = models.PositiveIntegerField(default=0)
+    node_id = models.CharField(max_length=36, blank=True, default="")
+    started_at = models.DateTimeField(null=True)
+    ended_at = models.DateTimeField(null=True)
+    state = models.CharField(max_length=12, default="running")
+    result = models.CharField(max_length=24, blank=True, default="")
+    sync_method = models.CharField(max_length=16, blank=True, default="")
+    time_source = models.CharField(max_length=24, default="recorded")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["risk_id", "round_no", "stage", "occurrence_no", "attempt_no"],
+                name="risk_stage_occurrence_uniq",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["strategy_id", "ended_at", "stage"], name="risk_stage_strategy_end"),
+            models.Index(fields=["ended_at", "strategy_id"], name="risk_stage_end_strategy"),
+            models.Index(fields=["node_id", "attempt_no"], name="risk_stage_node_attempt"),
+        ]
+
+
 class TicketNode(models.Model):
     """
     Ticket History
     """
 
+    objects = models.Manager()
     id = UUIDField(verbose_name=gettext_lazy("ID"), primary_key=True)
     risk_id = models.CharField(gettext_lazy("Risk ID"), max_length=255, db_index=True)
     operator = models.CharField(gettext_lazy("Operator"), max_length=255, db_index=True)

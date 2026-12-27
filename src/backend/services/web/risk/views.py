@@ -153,7 +153,7 @@ class RisksViewSet(ResourceViewSet):
             "process_risk_ticket",
         ]:
             return [RiskTicketPermission()]
-        if self.action in ["retrieve", "strategy_info"]:
+        if self.action in ["retrieve", "strategy_info", "stage_timings"]:
             return [
                 RiskViewPermission(actions=[ActionEnum.LIST_RISK], resource_meta=ResourceEnum.RISK, lookup_field="pk")
             ]
@@ -172,6 +172,8 @@ class RisksViewSet(ResourceViewSet):
             get_risk_ids = self.get_bulk_risk_ids if self.action.startswith("batch_") else None
             return [RiskConfirmPermission(get_risk_ids=get_risk_ids)]
         # 风险编辑相关权限
+        if self.action == "stage_timing_summary":
+            return [IsAuthenticated()]
         if self.action in ["update"]:
             return [InstanceActionPermission(actions=[ActionEnum.EDIT_RISK], resource_meta=ResourceEnum.RISK)]
         return []
@@ -185,6 +187,8 @@ class RisksViewSet(ResourceViewSet):
 
     resource_routes = [
         ResourceRoute("GET", resource.risk.retrieve_risk, pk_field="risk_id"),
+        ResourceRoute("GET", resource.risk.retrieve_stage_timings, pk_field="risk_id", endpoint="stage_timings"),
+        ResourceRoute("GET", resource.risk.stage_timing_summary, endpoint="stage_timing_summary"),
         ResourceRoute("GET", resource.risk.retrieve_risk_strategy_info, pk_field="risk_id", endpoint="strategy_info"),
         ResourceRoute(
             "POST",

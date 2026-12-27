@@ -91,6 +91,27 @@ def get_strategy_scene_id(strategy_id: int | None) -> int | None:
     )
 
 
+class RetrieveStageTimingsSerializer(serializers.Serializer):
+    risk_id = serializers.CharField(max_length=255)
+
+
+class StageTimingSummarySerializer(serializers.Serializer):
+    strategy_id = serializers.IntegerField(min_value=1)
+    start_date = serializers.DateField()
+    end_date = serializers.DateField()
+    stage = serializers.ChoiceField(
+        required=False,
+        choices=("creation",),
+    )
+    result = serializers.CharField(required=False, max_length=24)
+    sync_method = serializers.CharField(required=False, max_length=16)
+
+    def validate(self, attrs):
+        if attrs["end_date"] == datetime.date.max or not 0 <= (attrs["end_date"] - attrs["start_date"]).days < 31:
+            raise serializers.ValidationError("请选择连续 1 至 31 天")
+        return attrs
+
+
 class CreateEventSerializer(serializers.Serializer):
     """
     生成审计事件

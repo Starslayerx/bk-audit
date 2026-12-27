@@ -106,12 +106,14 @@ from services.web.risk.models import (
     AnalyseReportExtraInfo,
     ManualEvent,
     Risk,
+    RiskStageReport,
     TicketNode,
 )
 from services.web.risk.report import AIProvider
 from services.web.risk.report.markdown import render_ai_markdown
 from services.web.risk.report.markdown_extract import extract_markdown_report_body
 from services.web.risk.serializers import CreateEventSerializer
+from services.web.risk.stage_monitor import report_stage_day
 from services.web.risk.utils import (
     SOP_STATUS_WRITE_APPLY,
     SOP_STATUS_WRITE_CONFLICT,
@@ -1721,6 +1723,22 @@ def refresh_auto_process_detail(node_id: str, retry: int = 0):
         return
     if next_retry is not None:
         _schedule_callback_detail_refresh(node_id, next_retry)
+
+
+@periodic_task(
+    run_every=crontab(minute=15, hour=0),
+    queue="risk",
+    time_limit=settings.DEFAULT_CACHE_LOCK_TIMEOUT,
+)
+@lock(lock_name="celery:report_risk_stage_timings")
+def report_risk_stage_timings():
+    day = timezone.localdate(timezone=timezone.get_default_timezone()) - datetime.timedelta(days=1)
+    report_stage_day(day)
+    pending = RiskStageReport.objects.filter(day__lt=day, needs_review=True)
+    if not getattr(settings, "RISK_STAGE_MONITOR_SUPPORTS_CORRECTION", False):
+        pending = pending.filter(reported_at=None)
+    for stale in pending.values_list("day", flat=True).distinct():
+        report_stage_day(stale)
 
 
 @periodic_task(

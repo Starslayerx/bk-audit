@@ -41,11 +41,38 @@ from services.web.risk.models import (
     RiskExperience,
     RiskReport,
     RiskRule,
+    RiskStageReport,
+    RiskStageTiming,
     TicketNode,
     TicketPermission,
 )
 from services.web.risk.whitelist.models import RiskWhitelist, RiskWhitelistHit
 from services.web.risk.widgets import WhereConditionWidget
+
+
+@admin.register(RiskStageTiming)
+class RiskStageTimingAdmin(admin.ModelAdmin):
+    list_display = ("risk_id", "strategy_id", "round_no", "stage", "attempt_no", "started_at", "ended_at", "result")
+    list_filter = ("stage", "state", "result", "sync_method")
+    search_fields = ("=risk_id", "=node_id")
+    readonly_fields = tuple(field.name for field in RiskStageTiming._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(RiskStageReport)
+class RiskStageReportAdmin(RiskStageTimingAdmin):
+    list_display = ("day", "strategy_id", "reported_at", "needs_review")
+    list_filter = ("needs_review", "day")
+    search_fields = ("=strategy_id",)
+    readonly_fields = tuple(field.name for field in RiskStageReport._meta.fields)
 
 
 class StrategyFilter(admin.SimpleListFilter):

@@ -34,6 +34,22 @@ from services.web.risk.constants import (
 )
 
 
+class RiskStageTimingMetric(Metric):
+    documentation = "按策略、阶段、结果和同步方式统计风险单耗时"
+    metric_fields = {
+        "risk_stage_duration_count": MetricField(documentation="有效样本数", unit="count"),
+        "risk_stage_duration_p50_seconds": MetricField(documentation="P50", unit="s"),
+        "risk_stage_duration_p90_seconds": MetricField(documentation="P90", unit="s"),
+        "risk_stage_duration_p95_seconds": MetricField(documentation="P95", unit="s"),
+    }
+    dimension_fields = {
+        "strategy_id": MetricDimension(documentation="策略 ID"),
+        "stage": MetricDimension(documentation="阶段"),
+        "result": MetricDimension(documentation="结果"),
+        "sync_method": MetricDimension(documentation="同步方式"),
+    }
+
+
 class RiskEventProcessMetric(Metric):
     """风险事件处理结果计数：按策略、处理结果、失败原因聚合。"""
 

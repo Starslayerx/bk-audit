@@ -56,6 +56,7 @@ from services.web.risk.observability import (
 )
 from services.web.risk.parser import RiskNoticeParser
 from services.web.risk.serializers import CreateRiskSerializer
+from services.web.risk.stage_timings import record_creation
 from services.web.scene.constants import (
     BindingType,
     ResourceVisibilityType,
@@ -217,6 +218,7 @@ class RiskHandler:
         构造建单参数；传入 counter 时，事件因规则问题被丢弃会记入计数器
         """
 
+        event_time = datetime.datetime.fromtimestamp(event["event_time"] / 1000, tz=timezone.get_default_timezone())
         create_params = {
             "event_content": event.get("event_content"),
             "raw_event_id": event["raw_event_id"],
@@ -224,8 +226,8 @@ class RiskHandler:
             "event_evidence": event.get("event_evidence"),
             "event_type": self.parse_event_type(event.get("event_type")),
             "event_data": event.get("event_data"),
-            "event_time": datetime.datetime.fromtimestamp(event["event_time"] / 1000),
-            "event_end_time": datetime.datetime.fromtimestamp(event["event_time"] / 1000),
+            "event_time": event_time,
+            "event_end_time": event_time,
             "event_source": event.get("event_source"),
             "operator": self.parse_operator(event.get("operator")),
         }
@@ -370,7 +372,7 @@ class RiskHandler:
             logger.info("[UpdateRisk] Risk exists. risk_id=%s; last_end_time=%s", risk.risk_id, last_end_time)
             # 只在事件的时间更新的时候存储
             if risk.event_end_time.timestamp() < last_end_time:
-                risk.event_end_time = datetime.datetime.fromtimestamp(last_end_time)
+                risk.event_end_time = datetime.datetime.fromtimestamp(last_end_time, tz=timezone.get_default_timezone())
                 risk.event_data = event.get("event_data")
                 risk.save(update_fields=["event_end_time", "event_data"])
             if event.get("event_content") and risk.event_content != event["event_content"]:
@@ -411,6 +413,7 @@ class RiskHandler:
             else:
                 # 场景策略：生成时固化关注人名单与通知组快照（含通知方式，供后续通知与追溯）
                 self._snapshot_scene_followers(risk)
+            record_creation(risk)
         logger.info("[CreateRisk] Risk created. risk_id=%s", risk.risk_id)
         self._record(counter, event, RiskEventProcessResult.CREATED.value)
 
