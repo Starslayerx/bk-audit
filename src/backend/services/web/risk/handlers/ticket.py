@@ -63,6 +63,7 @@ from services.web.risk.models import (
     UserType,
 )
 from services.web.risk.parser import RiskNoticeParser
+from services.web.risk.stage_timings import transition
 from services.web.risk.utils import (
     SOP_STATUS_WRITE_CONFLICT,
     SOP_STATUS_WRITE_RETRY_GRACE,
@@ -333,11 +334,19 @@ class RiskFlowBaseHandler:
                 self.next_step_required = False
                 return
         self.pre_check(*args, **kwargs)
+        previous = self.risk.status
+        requested_at = timezone.now()
+        self._timing_node = None
+        self._approval_started_at = requested_at
         process_result = self.process(*args, **kwargs)
         self.update_operator(process_result=process_result, *args, **kwargs)
         self.update_status(process_result=process_result, *args, **kwargs)
+        changed_at = timezone.now()
         self.sync_display_status()
         self.record_history(process_result=process_result, *args, **kwargs)
+        transition(
+            self.risk, self.__class__.__name__, previous, changed_at, self._approval_started_at, self._timing_node
+        )
         self.auth_current_operator()
         self.notice_current_operator()
         self.auth_notice_user()
@@ -418,7 +427,7 @@ class RiskFlowBaseHandler:
             fields["itsm_ticket_id"] = self._itsm_ticket_id
         if self._callback_token:
             fields["callback_token"] = self._callback_token
-        self._create_history_node(
+        self._timing_node = self._create_history_node(
             process_result, self.build_history(process_result=process_result, *args, **kwargs), **fields
         )
         self.risk.save(update_fields=["last_operate_time"])

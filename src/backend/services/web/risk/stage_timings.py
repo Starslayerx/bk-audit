@@ -1,12 +1,14 @@
 from collections import defaultdict
 from datetime import datetime, time, timedelta
+from datetime import timezone as dt_timezone
 from itertools import chain
 from typing import cast
 
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, Max, OuterRef
 from django.utils import timezone
 
-from services.web.risk.models import RiskStageReport, RiskStageTiming
+from services.web.risk.constants import RiskStatus
+from services.web.risk.models import RiskStageReport, RiskStageTiming, TicketNode
 
 
 def mark_for_review(strategy_id, ended_at):
@@ -56,9 +58,94 @@ def record_creation(risk, queued_at, polled_at):
                     time_source="kafka",
                 )
             )
+    if risk.status == RiskStatus.PENDING_CONFIRM:
+        rows.append(
+            RiskStageTiming(
+                risk_id=risk.risk_id,
+                strategy_id=risk.strategy_id,
+                stage="confirmation",
+                started_at=risk.created_at,
+            )
+        )
     RiskStageTiming.objects.bulk_create(rows)
     for ended_at in {row.ended_at for row in rows if row.ended_at}:
         mark_for_review(risk.strategy_id, ended_at)
+
+
+def begin(risk, stage, at):
+    rows = RiskStageTiming.objects.filter(risk_id=risk.risk_id)
+    round_no = rows.aggregate(last=Max("round_no"))["last"]
+    if round_no is None:
+        round_no = 1
+    occurrence = rows.filter(round_no=round_no, stage=stage).aggregate(last=Max("occurrence_no"))["last"] or 0
+    return RiskStageTiming.objects.create(
+        risk_id=risk.risk_id,
+        strategy_id=risk.strategy_id,
+        round_no=round_no,
+        stage=stage,
+        occurrence_no=occurrence + 1,
+        started_at=at,
+    )
+
+
+def finish(row, at, result="", method=""):
+    row.ended_at = at
+    row.state = "finished"
+    row.result = result
+    row.sync_method = method
+    row.save(update_fields=["ended_at", "state", "result", "sync_method"])
+    mark_for_review(row.strategy_id, at)
+
+
+def transition(risk, action, previous, at, requested_at, node=None):
+    """风险单锁内处理真实动作。备注、转单及仅刷新状态的请求不切断阶段。"""
+    active = RiskStageTiming.objects.select_for_update().filter(risk_id=risk.risk_id, state="running")
+    if action in ("ConfirmRisk", "ConfirmAsMisReport"):
+        confirmation = active.filter(stage="confirmation").first() or begin(risk, "confirmation", risk.created_at)
+        finish(confirmation, at, "confirmed" if action == "ConfirmRisk" else "misreport")
+        return
+    if action == "CloseRisk":
+        if previous != RiskStatus.CLOSED:
+            for row in active:
+                finish(row, at, "closed")
+        return
+    if action == "NewRisk":
+        confirmed = RiskStageTiming.objects.filter(risk_id=risk.risk_id, stage="confirmation").first()
+        dispatch = begin(risk, "dispatch", confirmed.ended_at if confirmed else risk.created_at)
+        finish(dispatch, at)
+        if risk.status == RiskStatus.AWAIT_PROCESS:
+            begin(risk, "manual", at)
+        elif risk.status == RiskStatus.AUTO_PROCESS:
+            begin(risk, "auto", at)
+        return
+
+
+def historical_stages(risk, nodes=None):
+    """仅使用有明确动作边界的历史。未知的首次确认时间和同步方式保持为空。"""
+    number = 1
+    occurrences = defaultdict(int)
+    if nodes is None:
+        nodes = TicketNode.objects.filter(risk_id=risk.risk_id, is_test=False).order_by("timestamp", "id")
+    for node in nodes:
+        at = datetime.fromtimestamp(node.timestamp, tz=dt_timezone.utc)
+        stage = None
+        start = None
+        if node.action in ("ConfirmRisk", "ConfirmAsMisReport"):
+            stage = "confirmation"
+            start = risk.created_at
+        if stage:
+            occurrences[number, stage] += 1
+            yield RiskStageTiming(
+                risk_id=risk.risk_id,
+                strategy_id=risk.strategy_id,
+                round_no=number,
+                occurrence_no=occurrences[number, stage],
+                stage=stage,
+                started_at=start,
+                ended_at=at,
+                state="finished",
+                time_source="history",
+            )
 
 
 def detail(risk):
@@ -66,6 +153,10 @@ def detail(risk):
     rows = list(RiskStageTiming.objects.filter(risk_id=risk.risk_id))
     if not any(row.stage == "creation" for row in rows):
         rows.append(creation(risk))
+        existing = {(row.round_no, row.stage, row.occurrence_no) for row in rows}
+        rows.extend(
+            row for row in historical_stages(risk) if (row.round_no, row.stage, row.occurrence_no) not in existing
+        )
     rows.sort(key=lambda row: (row.round_no, row.started_at or row.ended_at or now, row.id or 0))
     rounds = defaultdict(list)
     for row in rows:
@@ -118,6 +209,47 @@ def statistics(groups):
     return result
 
 
+def historical_samples(risks, start, stop, stage):
+    """只读取目标日期内存在明确历史结束动作的旧单。"""
+    actions = ("ConfirmRisk", "ConfirmAsMisReport", "CloseRisk", "ForApprove", "AutoProcess")
+    candidates = TicketNode.objects.filter(
+        is_test=False, action__in=actions, timestamp__gte=start.timestamp(), timestamp__lt=stop.timestamp()
+    )
+    legacy = risks.filter(risk_id__in=candidates.values("risk_id")).filter(
+        ~Exists(RiskStageTiming.objects.filter(risk_id=OuterRef("risk_id"), stage="creation"))
+    )
+    pending = []
+    for risk in legacy.only("risk_id", "strategy_id", "created_at").iterator():
+        pending.append(risk)
+        if len(pending) == 200:
+            yield from historical_batch(pending, start, stop, stage)
+            pending.clear()
+    if pending:
+        yield from historical_batch(pending, start, stop, stage)
+
+
+def historical_batch(risks, start, stop, stage):
+    ids = [risk.risk_id for risk in risks]
+    recorded = set(
+        RiskStageTiming.objects.filter(risk_id__in=ids).values_list("risk_id", "round_no", "stage", "occurrence_no")
+    )
+    nodes = defaultdict(list)
+    for node in (
+        TicketNode.objects.filter(risk_id__in=ids, is_test=False)
+        .only("risk_id", "timestamp", "action")
+        .order_by("timestamp", "id")
+    ):
+        nodes[node.risk_id].append(node)
+    for risk in risks:
+        for row in historical_stages(risk, nodes[risk.risk_id]):
+            if (
+                (not stage or stage == row.stage)
+                and start <= row.ended_at < stop
+                and (row.risk_id, row.round_no, row.stage, row.occurrence_no) not in recorded
+            ):
+                yield row
+
+
 def summary(risks, strategy_id, start_date, end_date, stage="", result="", sync_method=""):
     tz = timezone.get_default_timezone()
     start = timezone.make_aware(datetime.combine(start_date, time.min), tz)
@@ -139,6 +271,8 @@ def summary(risks, strategy_id, start_date, end_date, stage="", result="", sync_
             ~Exists(RiskStageTiming.objects.filter(risk_id=OuterRef("risk_id"), stage="creation"))
         )
         legacy = map(creation, missing.only("risk_id", "event_time", "created_at", "strategy_id").iterator())
+    if stage in ("", "manual", "confirmation") and not result and not sync_method:
+        legacy = chain(legacy, historical_samples(risks, start, stop, stage))
     days = {start_date + timedelta(days=i): defaultdict(list) for i in range((end_date - start_date).days + 1)}
     total = defaultdict(list)
     for row in chain(recorded.iterator(), legacy):

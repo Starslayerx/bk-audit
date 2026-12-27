@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from apps.permission.handlers.actions import ActionEnum
 from core.tenant import get_platform_operator
-from services.web.risk.models import Risk, RiskStageReport, RiskStageTiming
+from services.web.risk.models import Risk, RiskStageReport, RiskStageTiming, TicketNode
 from services.web.risk.observability import RiskStageTimingMetric
 from services.web.risk.stage_timings import summary
 
@@ -25,7 +25,15 @@ def report_stage_day(day):
         ended_at__gte=start, ended_at__lt=end, risk_id__in=risks.values("risk_id")
     ).values_list("strategy_id", flat=True)
     stale = RiskStageReport.objects.filter(day=day, needs_review=True).values_list("strategy_id", flat=True)
-    for strategy_id in strategies.union(stages, stale):
+    historical = risks.filter(
+        risk_id__in=TicketNode.objects.filter(
+            is_test=False,
+            timestamp__gte=start.timestamp(),
+            timestamp__lt=end.timestamp(),
+            action__in=("ConfirmRisk", "ConfirmAsMisReport", "CloseRisk", "ForApprove", "AutoProcess"),
+        ).values("risk_id")
+    ).values_list("strategy_id", flat=True)
+    for strategy_id in strategies.union(stages, stale, historical):
         receipt, _ = RiskStageReport.objects.get_or_create(day=day, strategy_id=strategy_id)
         if receipt.reported_at and not receipt.needs_review:
             continue

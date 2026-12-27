@@ -106,6 +106,9 @@ class StageTimingSummarySerializer(serializers.Serializer):
             "before_queue",
             "queue",
             "after_poll",
+            "confirmation",
+            "dispatch",
+            "manual",
         ),
     )
     result = serializers.CharField(required=False, max_length=24)
