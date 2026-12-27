@@ -112,7 +112,12 @@ def transition(risk, action, previous, at, requested_at, node=None):
     if action == "CloseRisk":
         if previous != RiskStatus.CLOSED:
             for row in active:
-                finish(row, at, "closed")
+                if row.stage in ("redispatch", "execution", "retry"):
+                    row.state = "finished"
+                    row.result = "interrupted"
+                    row.save(update_fields=["state", "result"])
+                else:
+                    finish(row, at, "interrupted" if row.stage in ("approval", "auto") else "closed")
         return
     if action == "NewRisk":
         confirmed = RiskStageTiming.objects.filter(risk_id=risk.risk_id, stage="confirmation").first()

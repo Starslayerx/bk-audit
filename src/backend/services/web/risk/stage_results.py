@@ -116,6 +116,8 @@ def record_result(node, method, at=None, *, confirmed_only=False):
         segment(parent, "sync", None, at, attempt, result, method)
         if not confirmed_only:
             fill_execution(node, attempt)
+        if result != "interrupted":
+            segment(parent, "wait_close" if result == "success" else "wait_failure", at, None, attempt, result)
     else:
         result = "approved" if status.get("approve_result") else "rejected"
         if state in TicketStatus.get_failed_status():

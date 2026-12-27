@@ -31,6 +31,51 @@ class StageTimingTest(TicketTest):
         permissions.start()
         self.addCleanup(permissions.stop)
 
+    def test_close_and_callback_order(self):
+        for first in ("close", "callback"):
+            with self.subTest(first=first), RuleContext(pa_info={"need_approve": False}) as (
+                _,
+                rule,
+            ), RiskContext() as risk:
+                risk.rule_id = rule.rule_id
+                risk.rule_version = rule.version
+                risk.status = RiskStatus.AUTO_PROCESS
+                risk.save()
+                args = {"risk_id": risk.risk_id, "operator": "admin"}
+                with patch(
+                    "services.web.risk.handlers.ticket.api.bk_sops.get_template_info",
+                    return_value={"pipeline_tree": {"constants": {}}},
+                ), patch(
+                    "services.web.risk.handlers.ticket.api.bk_sops.create_task", return_value={"task_id": "123"}
+                ), patch(
+                    "services.web.risk.handlers.ticket.api.bk_sops.start_task"
+                ), patch(
+                    "services.web.risk.handlers.ticket.api.bk_sops.get_task_status", return_value={"state": "RUNNING"}
+                ), patch(
+                    "services.web.risk.handlers.ticket.resource.risk.force_revoke_auto_process",
+                    side_effect=RuntimeError("offline"),
+                ), patch(
+                    "services.web.risk.tasks.process_one_risk.delay"
+                ), patch(
+                    "services.web.risk.tasks._schedule_callback_detail_refresh"
+                ), patch.object(
+                    Risk, "iam_risk_filter", return_value=Q(pk__isnull=False)
+                ):
+                    AutoProcess(**args).run()
+                    node = risk.last_history
+                    if first == "close":
+                        CloseRisk(**args).run(description="early")
+                    apply_sops_task_callback(str(node.id), True, 1)
+                    CloseRisk(**args).run(description="final")
+                    rows = resource.risk.retrieve_stage_timings.request({"risk_id": risk.risk_id})["rounds"][0][
+                        "stages"
+                    ]
+                self.assertEqual(
+                    [s["result"] for s in rows if s["stage"] == "auto"],
+                    ["interrupted" if first == "close" else "success"],
+                )
+                self.assertEqual(sum(s["stage"] == "wait_close" for s in rows), int(first == "callback"))
+
     @override_settings(BKAPP_ENABLE_ITSM_V4=False)
     def test_approval_detail_and_rejection(self):
         with RuleContext() as (_, rule), RiskContext() as risk:
